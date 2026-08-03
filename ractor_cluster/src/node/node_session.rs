@@ -526,7 +526,7 @@ impl NodeSession {
                             self.node_server,
                             NodeServerMessage::ConnectionReady(myself.get_id())
                         )
-                        .map_err(|e| e.map(|_| ()))?;
+                        .map_err(ractor::RactorErr::discard_message)?;
                     }
                     ReadyState::SyncReceived | ReadyState::Ready => {
                         tracing::warn!("Received duplicate Ready signal");
@@ -1133,7 +1133,7 @@ impl Actor for NodeSession {
                                     .cast(NodeServerMessage::ConnectionAuthenticated(
                                         myself.get_id(),
                                     ))
-                                    .map_err(|e| e.map(|_| ()))?;
+                                    .map_err(ractor::MessagingErr::discard_message)?;
                                 let elected = if let Some(peer_name) = &state.name {
                                     let mut peer_name = peer_name.clone();
                                     peer_name.connection_id = state.connection_id;
@@ -1162,7 +1162,7 @@ impl Actor for NodeSession {
                                             .cast(NodeServerMessage::ConnectionReady(
                                                 myself.get_id(),
                                             ))
-                                            .map_err(|e| e.map(|_| ()))?;
+                                            .map_err(ractor::MessagingErr::discard_message)?;
                                     }
                                 } else {
                                     myself.stop(Some("session_election_lost".to_string()));

@@ -92,7 +92,7 @@ impl Actor for Listener {
                 .send_message(NodeServerMessage::PortChanged {
                     port: local_addr.port(),
                 })
-                .map_err(|e| e.map(|_| ()))?;
+                .map_err(ractor::MessagingErr::discard_message)?;
         }
 
         // startup the event processing loop by sending an initial msg

@@ -366,7 +366,7 @@ where
                 state
                     .factory
                     .cast(FactoryMessage::WorkerPong(state.wid, time.elapsed()))
-                    .map_err(|e| e.map(|_| ()))?;
+                    .map_err(MessagingErr::discard_message)?;
                 Ok(())
             }
             WorkerMessage::Dispatch(mut job) => {
@@ -381,7 +381,7 @@ where
                 state
                     .factory
                     .cast(FactoryMessage::Finished(state.wid, key))
-                    .map_err(|e| e.map(|_| ()))?;
+                    .map_err(MessagingErr::discard_message)?;
                 Ok(())
             }
         }
@@ -671,6 +671,10 @@ where
     /// Returns true if the worker is currently processing the given key
     pub fn is_processing_key(&self, key: &TKey) -> bool {
         self.curr_jobs.contains_key(key)
+    }
+
+    pub(crate) fn current_key(&self) -> Option<&TKey> {
+        self.curr_jobs.keys().next()
     }
 
     pub(crate) fn replace_worker(
