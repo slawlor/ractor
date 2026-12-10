@@ -571,7 +571,10 @@ where
     fn worker_finished_job(&mut self, who: WorkerId, key: TKey) -> Result<(), ActorProcessingErr> {
         let (is_worker_draining, should_drop_worker) = if let Some(worker) = self.pool.get_mut(&who)
         {
-            if let Some(job_options) = worker.worker_complete(key)? {
+            if let Some(job_options) = worker
+                .worker_complete(key)
+                .map_err(|e| (*e).map(|_| ()))?
+            {
                 self.stats.job_completed(&self.factory_name, &job_options);
             }
 

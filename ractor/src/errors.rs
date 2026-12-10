@@ -149,12 +149,7 @@ impl<T> std::fmt::Debug for MessagingErr<T> {
 // ActorProcessingErr which requires errors to be Sync.
 impl<T> std::error::Error for MessagingErr<T> {}
 
-// SAFETY: This bound will make the MessagingErr be marked as `Sync`,
-// even though all messages must only be `Send`. HOWEVER errors are generally
-// never read in a `Sync` required context, and this bound is only
-// required due to the auto-conversion to `std::error::Error``
-#[allow(unsafe_code)]
-unsafe impl<T> Sync for MessagingErr<T> {}
+// MessagingErr<T> is automatically Sync iff T: Sync.
 
 impl<T> From<tokio::sync::mpsc::error::SendError<T>> for MessagingErr<T> {
     fn from(e: tokio::sync::mpsc::error::SendError<T>) -> Self {
