@@ -162,7 +162,7 @@ where
             .choose_target_worker(&job, pool_size, worker_hint, worker_pool)
             .and_then(|wid| worker_pool.get_mut(&wid))
         {
-            worker.enqueue_job(job)?;
+            worker.enqueue_job(job).map_err(|e| (*e).map(|_| ()))?;
             Ok(RouteResult::Handled)
         } else {
             Ok(RouteResult::Backlog(job))
@@ -248,7 +248,7 @@ where
             .choose_target_worker(&job, pool_size, worker_hint, worker_pool)
             .and_then(|wid| worker_pool.get_mut(&wid))
         {
-            worker.enqueue_job(job)?;
+            worker.enqueue_job(job).map_err(|e| (*e).map(|_| ()))?;
             Ok(RouteResult::Handled)
         } else {
             Ok(RouteResult::Backlog(job))
@@ -355,7 +355,7 @@ where
             .choose_target_worker(&job, pool_size, worker_hint, worker_pool)
             .and_then(|wid| worker_pool.get_mut(&wid))
         {
-            worker.enqueue_job(job)?;
+            worker.enqueue_job(job).map_err(|e| (*e).map(|_| ()))?;
             Ok(RouteResult::Handled)
         } else {
             Ok(RouteResult::Backlog(job))
@@ -472,7 +472,7 @@ where
             .choose_target_worker(&job, pool_size, worker_hint, worker_pool)
             .and_then(|wid| worker_pool.get_mut(&wid))
         {
-            worker.enqueue_job(job)?;
+            worker.enqueue_job(job).map_err(|e| (*e).map(|_| ()))?;
             Ok(RouteResult::Handled)
         } else {
             Ok(RouteResult::Backlog(job))
@@ -558,7 +558,7 @@ where
             .choose_target_worker(&job, pool_size, worker_hint, worker_pool)
             .and_then(|wid| worker_pool.get_mut(&wid))
         {
-            worker.enqueue_job(job)?;
+            worker.enqueue_job(job).map_err(|e| (*e).map(|_| ()))?;
             Ok(RouteResult::Handled)
         } else {
             Ok(RouteResult::Backlog(job))

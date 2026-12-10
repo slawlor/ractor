@@ -365,7 +365,8 @@ where
 
                 state
                     .factory
-                    .cast(FactoryMessage::WorkerPong(state.wid, time.elapsed()))?;
+                    .cast(FactoryMessage::WorkerPong(state.wid, time.elapsed()))
+                    .map_err(|e| e.map(|_| ()))?;
                 Ok(())
             }
             WorkerMessage::Dispatch(mut job) => {
@@ -379,7 +380,8 @@ where
                 }?;
                 state
                     .factory
-                    .cast(FactoryMessage::Finished(state.wid, key))?;
+                    .cast(FactoryMessage::Finished(state.wid, key))
+                    .map_err(|e| e.map(|_| ()))?;
                 Ok(())
             }
         }
