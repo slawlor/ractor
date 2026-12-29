@@ -15,3 +15,6 @@ updates:
     directory: /
     schedule:
       interval: daily
+    ignore:
+      # Pinned intentionally for the Rust 1.85 MSRV CI check (and @stable for benchmarks)
+      - dependency-name: "dtolnay/rust-toolchain"
