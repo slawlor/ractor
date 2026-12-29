@@ -35,7 +35,8 @@ pub(crate) enum MuxedMessage {
 }
 
 const MESSAGE_ADMISSION_CLOSED: usize = 1usize << (usize::BITS - 1);
-const DRAIN_MARKER_SENT: usize = 1usize << (usize::BITS - 2);
+const DRAIN_MARKER_REQUESTED: usize = 1usize << (usize::BITS - 2);
+const DRAIN_MARKER_SENT: usize = 1usize << (usize::BITS - 3);
 const MESSAGE_ADMISSION_COUNT_MASK: usize = DRAIN_MARKER_SENT - 1;
 
 struct MessageAdmission<'a>(&'a ActorProperties);
@@ -44,7 +45,9 @@ impl Drop for MessageAdmission<'_> {
     fn drop(&mut self) {
         let previous = self.0.message_admission.fetch_sub(1, Ordering::AcqRel);
         debug_assert_ne!(previous & MESSAGE_ADMISSION_COUNT_MASK, 0);
-        if previous & MESSAGE_ADMISSION_CLOSED != 0 && previous & MESSAGE_ADMISSION_COUNT_MASK == 1
+        if previous & DRAIN_MARKER_REQUESTED != 0
+            && previous & DRAIN_MARKER_SENT == 0
+            && previous & MESSAGE_ADMISSION_COUNT_MASK == 1
         {
             let _ = self.0.send_drain_marker();
         }
@@ -145,6 +148,9 @@ impl ActorProperties {
     ///
     /// Returns the status observed immediately before this update.
     pub(crate) fn set_status(&self, status: ActorStatus) -> ActorStatus {
+        if status >= ActorStatus::Draining {
+            self.close_message_admission();
+        }
         Self::status_from_u8(self.status.fetch_max(status as u8, Ordering::SeqCst))
     }
 
@@ -195,13 +201,8 @@ impl ActorProperties {
     where
         TMessage: Message,
     {
-        let status = self.get_status();
-        if status >= ActorStatus::Draining {
-            // if currently draining, stopping or stopped: reject messages directly.
-            return Err(MessagingErr::SendErr(message));
-        }
-
         let Some(_admission) = self.try_admit_message() else {
+            // Currently draining, stopping, or stopped: reject messages directly.
             return Err(MessagingErr::SendErr(message));
         };
         let boxed = message
@@ -216,23 +217,16 @@ impl ActorProperties {
     }
 
     fn try_admit_message(&self) -> Option<MessageAdmission<'_>> {
-        let mut state = self.message_admission.load(Ordering::Relaxed);
-        loop {
-            if state & MESSAGE_ADMISSION_CLOSED != 0 {
-                return None;
-            }
-            debug_assert!(state & MESSAGE_ADMISSION_COUNT_MASK < MESSAGE_ADMISSION_COUNT_MASK);
-
-            match self.message_admission.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(MessageAdmission(self)),
-                Err(observed) => state = observed,
-            }
+        let previous = self.message_admission.fetch_add(1, Ordering::Acquire);
+        let admission = MessageAdmission(self);
+        debug_assert_ne!(
+            previous & MESSAGE_ADMISSION_COUNT_MASK,
+            MESSAGE_ADMISSION_COUNT_MASK
+        );
+        if previous & MESSAGE_ADMISSION_CLOSED != 0 {
+            return None;
         }
+        Some(admission)
     }
 
     fn close_message_admission(&self) {
@@ -243,7 +237,7 @@ impl ActorProperties {
     fn send_drain_marker(&self) -> Result<(), MessagingErr<()>> {
         let mut state = self.message_admission.load(Ordering::Acquire);
         loop {
-            if state & MESSAGE_ADMISSION_CLOSED == 0
+            if state & DRAIN_MARKER_REQUESTED == 0
                 || state & MESSAGE_ADMISSION_COUNT_MASK != 0
                 || state & DRAIN_MARKER_SENT != 0
             {
@@ -268,7 +262,10 @@ impl ActorProperties {
     }
 
     pub(crate) fn drain(&self) -> Result<(), MessagingErr<()>> {
-        self.close_message_admission();
+        self.message_admission.fetch_or(
+            MESSAGE_ADMISSION_CLOSED | DRAIN_MARKER_REQUESTED,
+            Ordering::AcqRel,
+        );
         self.status
             .fetch_max(ActorStatus::Draining as u8, Ordering::SeqCst);
         self.send_drain_marker()
@@ -286,10 +283,6 @@ impl ActorProperties {
         &self,
         message: SerializedMessage,
     ) -> Result<(), Box<MessagingErr<SerializedMessage>>> {
-        if self.get_status() >= ActorStatus::Draining {
-            return Err(Box::new(MessagingErr::SendErr(message)));
-        }
-
         let Some(_admission) = self.try_admit_message() else {
             return Err(Box::new(MessagingErr::SendErr(message)));
         };
@@ -335,6 +328,11 @@ impl ActorProperties {
     /// Wait for the actor to exit
     pub(crate) async fn wait(&self) {
         let notified = self.wait_handler.notified();
+        let mut notified = std::pin::pin!(notified);
+        // Register in the waiter queue BEFORE reading `status` so concurrent
+        // waiters cannot miss `notify_waiters()` when the actor transitions to
+        // `Stopped`.
+        notified.as_mut().enable();
         if self.get_status() != ActorStatus::Stopped {
             notified.await;
         }
@@ -352,7 +350,5 @@ impl ActorProperties {
 
     pub(crate) fn notify_stop_listener(&self) {
         self.wait_handler.notify_waiters();
-        // Preserve one permit for a waiter created after the actor stopped.
-        self.wait_handler.notify_one();
     }
 }

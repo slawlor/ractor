@@ -9,7 +9,6 @@ edition = "2021"
 keywords = ["actor", "ractor", "cluster"]
 repository = "https://github.com/slawlor/ractor"
 readme = "README.md"
-homepage = "https://github.com/slawlor/ractor"
 categories = ["asynchronous"]
 build = "src/build.rs"
 rust-version.workspace = true

@@ -109,7 +109,8 @@ impl JobOptions {
         let span = {
             #[cfg(feature = "message_span_propogation")]
             {
-                Some(Span::current())
+                let current = Span::current();
+                (!current.is_none()).then_some(current)
             }
             #[cfg(not(feature = "message_span_propogation"))]
             {
@@ -119,8 +120,8 @@ impl JobOptions {
         let submit_time = SystemTime::now();
         Self {
             submit_time,
-            factory_time: SystemTime::now(),
-            worker_time: SystemTime::now(),
+            factory_time: submit_time,
+            worker_time: submit_time,
             ttl,
             ttl_timer: ttl.map(TtlTimer::new),
             span,

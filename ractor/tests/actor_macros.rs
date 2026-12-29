@@ -853,3 +853,44 @@ fn actor_macro_diagnostics_are_actionable() {
     let tests = trybuild::TestCases::new();
     tests.compile_fail("tests/ui/actor_macros/*.rs");
 }
+
+#[ractor::concurrency::test]
+async fn mutually_exclusive_cfg_handlers_compile_and_dispatch() {
+    enum PlatformMessage {
+        Query(ractor::RpcReplyPort<&'static str>),
+    }
+
+    #[cfg(feature = "cluster")]
+    impl ractor::Message for PlatformMessage {}
+
+    struct PlatformActor;
+
+    #[ractor::actor(message = PlatformMessage)]
+    impl PlatformActor {
+        #[cfg(unix)]
+        #[ractor::message(PlatformMessage::Query(reply))]
+        fn query_unix(&self, reply: ractor::RpcReplyPort<&'static str>) {
+            let _ = reply.send("unix");
+        }
+
+        #[cfg(not(unix))]
+        #[ractor::message(PlatformMessage::Query(reply))]
+        fn query_non_unix(&self, reply: ractor::RpcReplyPort<&'static str>) {
+            let _ = reply.send("other");
+        }
+    }
+
+    let (actor, handle) = Actor::spawn(None, PlatformActor, ())
+        .await
+        .expect("platform actor should start");
+
+    let answer =
+        ractor::call_t!(actor, PlatformMessage::Query, 100).expect("platform actor should reply");
+    #[cfg(unix)]
+    assert_eq!(answer, "unix");
+    #[cfg(not(unix))]
+    assert_eq!(answer, "other");
+
+    actor.stop(None);
+    handle.await.expect("platform actor should stop cleanly");
+}

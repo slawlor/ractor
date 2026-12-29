@@ -147,6 +147,7 @@ fn authenticated_state(tcp: Option<ActorRef<SessionMessage>>) -> NodeSessionStat
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     }
 }
 
@@ -409,6 +410,7 @@ async fn node_sesison_client_auth_success() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
 
     // Client sends their name, Server responds with Ok
@@ -562,6 +564,7 @@ async fn node_session_client_auth_session_state_failures() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
 
     // Client sends their name, Server responds with Ok
@@ -700,6 +703,7 @@ async fn node_session_server_auth_success() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
 
     // Client sends their name
@@ -803,6 +807,7 @@ async fn node_session_server_auth_session_state_failures() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
 
     // Other session continues, this one dies
@@ -962,6 +967,7 @@ async fn node_session_handle_node_msg() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
     // add the "remote" actor
     state
@@ -1067,6 +1073,7 @@ async fn node_session_handle_control() {
         ping_task: None,
         epoch: Instant::now(),
         pong_warnings: PongWarnings::default(),
+        limits: SessionLimits::default(),
     };
 
     // check spawn creates a remote actor
@@ -1200,6 +1207,86 @@ async fn node_session_handle_control() {
     // TODO: ping? for healthchecks
 
     // cleanup
+    dummy_server.stop(None);
+    dummy_session.stop(None);
+    dummy_shandle.await.unwrap();
+    dummy_chandle.await.unwrap();
+}
+
+#[ractor::concurrency::test]
+async fn terminate_control_message_tolerates_already_stopped_remote_actor() {
+    let (dummy_server, dummy_shandle) = Actor::spawn(None, DummyNodeServer, ())
+        .await
+        .expect("Failed to start fake node server");
+    let (dummy_session, dummy_chandle) = Actor::spawn(None, DummyNodeSession, ())
+        .await
+        .expect("Failed to start fake node session");
+
+    let session = NodeSession {
+        node_id: 7,
+        is_server: false,
+        cookie: "cookie".to_string(),
+        node_server: dummy_server.clone(),
+        this_node_name: auth_protocol::NameMessage {
+            name: "node_a".to_string(),
+            flags: Some(auth_protocol::NodeFlags { version: 1 }),
+            connection_string: "localhost:8080".to_string(),
+            connection_id: 0,
+        },
+        connection_mode: NodeConnectionMode::Isolated,
+        max_inbound_frame_size: super::super::DEFAULT_MAX_INBOUND_FRAME_SIZE,
+        connection_id: 0,
+    };
+
+    let mut state = authenticated_state(None);
+    let session_ref: ActorRef<crate::node::NodeSessionMessage> = dummy_session.get_cell().into();
+
+    // Spawn a RemoteActor via Spawn control message, stop it locally first, then
+    // deliver a remote Terminate control message for the same PID.
+    session
+        .handle_control(
+            &mut state,
+            control_protocol::ControlMessage {
+                msg: Some(control_protocol::control_message::Msg::Spawn(
+                    control_protocol::Spawn {
+                        actors: vec![control_protocol::Actor {
+                            name: None,
+                            pid: 77,
+                        }],
+                    },
+                )),
+            },
+            session_ref.clone(),
+        )
+        .await
+        .expect("Spawn should succeed");
+
+    let remote_actor = state
+        .remote_actors
+        .get(&77)
+        .expect("remote actor should exist")
+        .clone();
+    remote_actor
+        .stop_and_wait(None, Some(Duration::from_secs(1)))
+        .await
+        .expect("local stop of remote actor should succeed");
+
+    // Delivering Terminate for an already-stopped RemoteActor must NOT return Err
+    // and terminate the NodeSession.
+    session
+        .handle_control(
+            &mut state,
+            control_protocol::ControlMessage {
+                msg: Some(control_protocol::control_message::Msg::Terminate(
+                    control_protocol::Terminate { ids: vec![77] },
+                )),
+            },
+            session_ref,
+        )
+        .await
+        .expect("Terminate for already-stopped remote actor should not fail NodeSession");
+    assert!(!state.remote_actors.contains_key(&77));
+
     dummy_server.stop(None);
     dummy_session.stop(None);
     dummy_shandle.await.unwrap();

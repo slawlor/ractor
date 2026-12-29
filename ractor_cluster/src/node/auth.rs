@@ -79,7 +79,7 @@ impl ServerAuthenticationProcess {
                 }
                 proto::authentication_message::Msg::ClientChallenge(challenge_reply) => {
                     if let Self::WaitingOnClientChallengeReply(_, digest) = &self {
-                        if digest.to_vec() == challenge_reply.digest {
+                        if crate::hash::constant_time_eq(digest, &challenge_reply.digest) {
                             let reply_digest =
                                 crate::hash::challenge_digest(cookie, challenge_reply.challenge);
                             return Self::Ok(reply_digest);
@@ -154,7 +154,7 @@ impl ClientAuthenticationProcess {
                 }
                 proto::authentication_message::Msg::ServerAck(challenge_ack) => {
                     if let Self::WaitingForServerChallengeAck(_, _, _, expected_digest) = &self {
-                        if expected_digest.to_vec() == challenge_ack.digest {
+                        if crate::hash::constant_time_eq(expected_digest, &challenge_ack.digest) {
                             return Self::Ok;
                         } else {
                             return Self::Close;

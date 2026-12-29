@@ -65,7 +65,7 @@ impl ActorCell {
         #[cfg(feature = "cluster")]
         if let Err(err) = crate::registry::pid_registry::register_pid(cell.get_id(), cell.clone()) {
             if let Some(r_name) = &name {
-                crate::registry::unregister(r_name);
+                crate::registry::unregister_if_matches(r_name, cell.get_id());
             }
             return Err(err.into());
         }
@@ -587,7 +587,30 @@ impl<TActor: ThreadLocalActor> ThreadLocalActorRuntime<TActor> {
         #[cfg(feature = "message_span_propogation")]
         let current_span_when_message_was_sent = msg.span.take();
 
-        // An error here will bubble up to terminate the actor
+        #[cfg(feature = "cluster")]
+        let typed_msg = if msg.serialized_msg.is_some() {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| TActor::Msg::from_boxed(msg))) {
+                Ok(Ok(message)) => message,
+                Ok(Err(_)) => {
+                    tracing::debug!(
+                        "Dropping serialized message that thread-local actor {:?} could not decode",
+                        myself.get_id()
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "Dropping serialized message whose decoder panicked for thread-local actor {:?}",
+                        myself.get_id()
+                    );
+                    return Ok(());
+                }
+            }
+        } else {
+            TActor::Msg::from_boxed(msg)?
+        };
+
+        #[cfg(not(feature = "cluster"))]
         let typed_msg = TActor::Msg::from_boxed(msg)?;
 
         #[cfg(feature = "message_span_propogation")]

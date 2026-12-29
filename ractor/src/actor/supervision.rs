@@ -54,6 +54,19 @@ impl SupervisionTree {
         }
 
         let child_id = child.get_id();
+        // Prevent self-links and supervision cycles (which create Arc reference cycles
+        // and deadlock stop_children_and_wait / drain_children_and_wait).
+        if child_id == supervisor.get_id() {
+            return false;
+        }
+        let mut ancestor = supervisor.inner.tree.supervisor.lock().unwrap().clone();
+        while let Some(current) = ancestor {
+            if current.get_id() == child_id {
+                return false;
+            }
+            ancestor = current.inner.tree.supervisor.lock().unwrap().clone();
+        }
+
         let mut new_children_guard = supervisor.inner.tree.children.lock().unwrap();
         let Some(new_children) = new_children_guard.as_mut() else {
             return false;

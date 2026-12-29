@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::TryInto;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -44,6 +47,11 @@ const MAX_PING_LATENCY_MS: u64 = 5000;
 const MIN_PROTOBUF_TIMESTAMP_SECONDS: i64 = -62_135_596_800;
 const MAX_PROTOBUF_TIMESTAMP_SECONDS: i64 = 253_402_300_799;
 const NANOSECONDS_PER_SECOND: i32 = 1_000_000_000;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_INBOUND_RPC_TASKS: usize = 1024;
+const SPAWN_SYNC_CHUNK_SIZE: usize = 512;
+const MAX_CONCURRENT_TRANSITIVE_DIALS: usize = 16;
+const TRANSITIVE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests;
@@ -428,33 +436,49 @@ impl NodeSession {
                     }
                 }
                 node_protocol::node_message::Msg::Call(call_args) => {
+                    while state.limits.inbound_rpc_tasks.try_join_next().is_some() {}
+
                     let to = call_args.to;
                     let tag = call_args.tag;
                     if let Some(actor) = state.authorized_local_actor(call_args.to) {
+                        let Ok(permit) =
+                            state.limits.inbound_rpc_permits.clone().try_acquire_owned()
+                        else {
+                            tracing::warn!(
+                                "Dropping inbound remote RPC (tag={tag}, to={to}) on NodeSession {}: max concurrent inbound RPCs ({MAX_INBOUND_RPC_TASKS}) reached",
+                                self.node_id,
+                            );
+                            return;
+                        };
+
                         let (tx, rx) = ractor::concurrency::oneshot();
 
                         // send off the transmission in the serialized format, letting the message's own deserialization handle
                         // the conversion
                         let maybe_timeout = call_args.timeout_ms.map(Duration::from_millis);
-                        if let Some(timeout) = maybe_timeout {
-                            let _ = actor.send_serialized(SerializedMessage::Call {
+                        let send_res = if let Some(timeout) = maybe_timeout {
+                            actor.send_serialized(SerializedMessage::Call {
                                 args: call_args.what,
                                 reply: (tx, timeout).into(),
                                 variant: call_args.variant,
                                 metadata: call_args.metadata,
-                            });
+                            })
                         } else {
-                            let _ = actor.send_serialized(SerializedMessage::Call {
+                            actor.send_serialized(SerializedMessage::Call {
                                 args: call_args.what,
                                 reply: tx.into(),
                                 variant: call_args.variant,
                                 metadata: call_args.metadata,
-                            });
+                            })
+                        };
+
+                        if send_res.is_err() {
+                            return;
                         }
 
-                        // kick off a background task to reply to the channel request, threading the tag and who to reply to
-                        #[allow(clippy::let_underscore_future)]
-                        let _ = ractor::concurrency::spawn(async move {
+                        // kick off a tracked background task to reply to the channel request, threading the tag and who to reply to
+                        state.limits.inbound_rpc_tasks.spawn(async move {
+                            let _permit = permit;
                             if let Some(timeout) = maybe_timeout {
                                 if let Ok(Ok(result)) =
                                     ractor::concurrency::timeout(timeout, rx).await
@@ -552,9 +576,7 @@ impl NodeSession {
                 control_protocol::control_message::Msg::Terminate(termination) => {
                     for pid in termination.ids {
                         if let Some(actor) = state.remote_actors.remove(&pid) {
-                            actor
-                                .stop_and_wait(Some("remote".to_string()), None)
-                                .await?;
+                            let _ = actor.stop_and_wait(Some("remote".to_string()), None).await;
                             tracing::debug!(
                                 "Actor {pid} on node {} exited, terminating local `RemoteActor` {}",
                                 self.node_id,
@@ -652,6 +674,8 @@ impl NodeSession {
                     }
                 }
                 control_protocol::control_message::Msg::NodeSessions(sessions) => {
+                    while state.limits.transitive_dial_tasks.try_join_next().is_some() {}
+
                     if let NodeConnectionMode::Transitive = self.connection_mode {
                         let existing_sessions = if let Ok(sessions) = ractor::call_t!(
                             self.node_server,
@@ -676,16 +700,76 @@ impl NodeSession {
                                 || session_name.connection_string
                                     == self.this_node_name.connection_string)
                             {
+                                let endpoint = session_name.connection_string;
+                                {
+                                    let mut in_flight = state
+                                        .limits
+                                        .in_flight_transitive_dials
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if !in_flight.insert(endpoint.clone()) {
+                                        continue;
+                                    }
+                                }
+
+                                let Ok(permit) = state
+                                    .limits
+                                    .transitive_dial_permits
+                                    .clone()
+                                    .try_acquire_owned()
+                                else {
+                                    let mut in_flight = state
+                                        .limits
+                                        .in_flight_transitive_dials
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    in_flight.remove(&endpoint);
+                                    tracing::warn!(
+                                        "Skipping transitive connection to {endpoint}: max concurrent dials ({MAX_CONCURRENT_TRANSITIVE_DIALS}) reached"
+                                    );
+                                    continue;
+                                };
+
                                 // we aren't connected to this peer, start connecting
                                 let node_server = self.node_server.clone();
-                                ractor::concurrency::spawn(async move {
-                                    if let Err(connect_err) = super::client::connect(
-                                        &node_server,
-                                        session_name.connection_string.clone(),
+                                let in_flight_set = state.limits.in_flight_transitive_dials.clone();
+                                state.limits.transitive_dial_tasks.spawn(async move {
+                                    let _permit = permit;
+                                    struct InFlightGuard {
+                                        endpoint: String,
+                                        set: Arc<std::sync::Mutex<HashSet<String>>>,
+                                    }
+                                    impl Drop for InFlightGuard {
+                                        fn drop(&mut self) {
+                                            let mut guard = self
+                                                .set
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.remove(&self.endpoint);
+                                        }
+                                    }
+                                    let _guard = InFlightGuard {
+                                        endpoint: endpoint.clone(),
+                                        set: in_flight_set,
+                                    };
+
+                                    match tokio::time::timeout(
+                                        TRANSITIVE_DIAL_TIMEOUT,
+                                        super::client::connect(&node_server, endpoint.clone()),
                                     )
                                     .await
                                     {
-                                        tracing::warn!("Node transitive connection, failed to connect to {} with '{connect_err}'", session_name.connection_string);
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(connect_err)) => {
+                                            tracing::warn!(
+                                                "Node transitive connection, failed to connect to {endpoint} with '{connect_err}'"
+                                            );
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "Node transitive connection to {endpoint} timed out"
+                                            );
+                                        }
                                     }
                                 });
                             }
@@ -726,7 +810,8 @@ impl NodeSession {
         // setup PID monitoring
         ractor::registry::pid_registry::monitor(myself.get_cell());
 
-        // Scan all PIDs and spawn them on the remote host
+        // Scan all PIDs and spawn them on the remote host in bounded chunks so large
+        // actor registries do not exceed the per-frame size limit.
         let pids = ractor::registry::pid_registry::get_all_pids()
             .into_iter()
             .filter(|act| act.supports_remoting())
@@ -738,23 +823,20 @@ impl NodeSession {
         state
             .advertised_local_pids
             .extend(pids.iter().map(|actor| actor.pid));
-        if !pids.is_empty() {
+        for chunk in pids.chunks(SPAWN_SYNC_CHUNK_SIZE) {
             let msg = control_protocol::ControlMessage {
                 msg: Some(control_protocol::control_message::Msg::Spawn(
-                    control_protocol::Spawn { actors: pids },
+                    control_protocol::Spawn {
+                        actors: chunk.to_vec(),
+                    },
                 )),
             };
             state.tcp_send_control(msg);
         }
 
-        // setup scope monitoring
+        // setup global scope/group monitoring
         ractor::pg::monitor_scope(
             ractor::pg::ALL_SCOPES_NOTIFICATION.to_string(),
-            myself.get_cell(),
-        );
-        // setup PG monitoring
-        ractor::pg::monitor(
-            ractor::pg::ALL_GROUPS_NOTIFICATION.to_string(),
             myself.get_cell(),
         );
 
@@ -856,6 +938,49 @@ struct PongWarnings {
     slow: bool,
 }
 
+#[derive(Debug)]
+struct SessionLimits {
+    authenticated: Arc<AtomicBool>,
+    auth_timeout_task: Option<AbortOnDropTask>,
+    inbound_rpc_permits: Arc<tokio::sync::Semaphore>,
+    inbound_rpc_tasks: tokio::task::JoinSet<()>,
+    transitive_dial_permits: Arc<tokio::sync::Semaphore>,
+    in_flight_transitive_dials: Arc<std::sync::Mutex<HashSet<String>>>,
+    transitive_dial_tasks: tokio::task::JoinSet<()>,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            authenticated: Arc::new(AtomicBool::new(false)),
+            auth_timeout_task: None,
+            inbound_rpc_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_RPC_TASKS)),
+            inbound_rpc_tasks: tokio::task::JoinSet::new(),
+            transitive_dial_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_TRANSITIVE_DIALS,
+            )),
+            in_flight_transitive_dials: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            transitive_dial_tasks: tokio::task::JoinSet::new(),
+        }
+    }
+}
+
+impl SessionLimits {
+    fn abort_all(&mut self) {
+        if let Some(mut task) = self.auth_timeout_task.take() {
+            task.abort();
+        }
+        self.inbound_rpc_tasks.abort_all();
+        self.transitive_dial_tasks.abort_all();
+    }
+}
+
+impl Drop for SessionLimits {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 /// The state of the node session
 #[derive(Debug)]
 pub struct NodeSessionState {
@@ -871,6 +996,7 @@ pub struct NodeSessionState {
     ready: ReadyState,
     remote_actors: HashMap<u64, ActorRef<RemoteActorMessage>>,
     advertised_local_pids: HashSet<u64>,
+    limits: SessionLimits,
 }
 
 impl NodeSessionState {
@@ -1039,6 +1165,7 @@ impl Actor for NodeSession {
     ) -> Result<Self::State, ActorProcessingErr> {
         let peer_addr = stream.peer_addr();
         let local_addr = stream.local_addr();
+        let mut limits = SessionLimits::default();
         // startup the TCP socket handler for message write + reading
         let actor = crate::net::Session::spawn_linked(
             myself.clone(),
@@ -1046,9 +1173,21 @@ impl Actor for NodeSession {
             peer_addr,
             local_addr,
             self.max_inbound_frame_size,
+            limits.authenticated.clone(),
             myself.get_cell(),
         )
         .await?;
+
+        let timeout_myself = myself.clone();
+        limits.auth_timeout_task = Some(AbortOnDropTask::new(ractor::concurrency::spawn(
+            async move {
+                ractor::concurrency::sleep(AUTH_TIMEOUT).await;
+                tracing::warn!(
+                    "NodeSession authentication timed out for {peer_addr}; closing session"
+                );
+                timeout_myself.stop(Some("auth_timeout".to_string()));
+            },
+        )));
 
         let state = Self::State {
             tcp: Some(actor),
@@ -1067,6 +1206,7 @@ impl Actor for NodeSession {
             local_addr,
             epoch: Instant::now(),
             pong_warnings: PongWarnings::default(),
+            limits,
         };
 
         // If a client-connection, startup the handshake
@@ -1089,13 +1229,10 @@ impl Actor for NodeSession {
         if let Some(mut ping_task) = state.ping_task.take() {
             ping_task.abort();
         }
+        state.limits.abort_all();
         // unhook monitoring sessions
         ractor::pg::demonitor_scope(
             ractor::pg::ALL_SCOPES_NOTIFICATION.to_string(),
-            myself.get_id(),
-        );
-        ractor::pg::demonitor(
-            ractor::pg::ALL_GROUPS_NOTIFICATION.to_string(),
             myself.get_id(),
         );
         ractor::registry::pid_registry::demonitor(myself.get_id());
@@ -1129,6 +1266,12 @@ impl Actor for NodeSession {
                             self.handle_auth(state, auth_message, myself.clone()).await;
                             // If we were not originally authenticated, but now we are, startup the node sync'ing logic
                             if !p_state && state.auth.is_ok() {
+                                state.limits.authenticated.store(true, Ordering::Release);
+                                if let Some(mut auth_timeout) =
+                                    state.limits.auth_timeout_task.take()
+                                {
+                                    auth_timeout.abort();
+                                }
                                 self.node_server
                                     .cast(NodeServerMessage::ConnectionAuthenticated(
                                         myself.get_id(),
