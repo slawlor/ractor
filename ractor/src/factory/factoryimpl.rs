@@ -391,6 +391,8 @@ where
             if let Some(existing_worker) = self.pool.get_mut(&wid) {
                 // mark the worker as healthy again
                 existing_worker.set_draining(false);
+                self.router
+                    .on_worker_key_change(wid, existing_worker.current_key());
                 if existing_worker.is_available() {
                     self.router.on_worker_availability_change(wid, true);
                 }
@@ -445,6 +447,7 @@ where
                         // drained, stop and drop
                         tracing::trace!("Stopping worker {wid}");
                         self.router.on_worker_availability_change(wid, false);
+                        self.router.on_worker_key_change(wid, None);
                         mut_worker.actor.stop(None);
                         let removed = existing_worker.remove();
                         self.worker_by_actor.remove(&removed.actor.get_id());
@@ -569,29 +572,35 @@ where
     }
 
     fn worker_finished_job(&mut self, who: WorkerId, key: TKey) -> Result<(), ActorProcessingErr> {
-        let (is_worker_draining, should_drop_worker) = if let Some(worker) = self.pool.get_mut(&who)
-        {
-            if let Some(job_options) = worker.worker_complete(key).map_err(|e| (*e).map(|_| ()))? {
-                self.stats.job_completed(&self.factory_name, &job_options);
-            }
+        let (is_worker_draining, should_drop_worker, current_key) =
+            if let Some(worker) = self.pool.get_mut(&who) {
+                if let Some(job_options) = worker
+                    .worker_complete(key)
+                    .map_err(|err| (*err).discard_message())?
+                {
+                    self.stats.job_completed(&self.factory_name, &job_options);
+                }
 
-            if worker.is_draining {
-                // don't schedule more work
-                (true, !worker.is_working())
+                if worker.is_draining {
+                    // don't schedule more work
+                    (true, !worker.is_working(), worker.current_key().cloned())
+                } else {
+                    (false, false, worker.current_key().cloned())
+                }
             } else {
-                (false, false)
-            }
-        } else {
-            (false, false)
-        };
+                (false, false, None)
+            };
+        self.router.on_worker_key_change(who, current_key.as_ref());
 
         if should_drop_worker {
+            self.router.on_worker_availability_change(who, false);
             let worker = self.pool.remove(&who);
             if let Some(w) = worker {
                 self.worker_by_actor.remove(&w.actor.get_id());
                 tracing::trace!("Stopping worker {}", w.wid);
                 w.actor.stop(None);
             }
+            self.try_route_next_active_job(None)?;
         } else if !is_worker_draining {
             self.try_route_next_active_job(Some(who))?;
             if matches!(self.pool.get(&who), Some(w) if w.is_available()) {
@@ -1034,13 +1043,14 @@ where
                         if should_ping_replacement {
                             let _ = worker.send_factory_ping();
                         }
-                        Some((worker.wid, replacement_id))
+                        Some((worker.wid, replacement_id, worker.current_key().cloned()))
                     } else {
                         None
                     };
-                if let Some((wid, replacement_id)) = replacement {
+                if let Some((wid, replacement_id, key)) = replacement {
                     state.worker_by_actor.remove(&who.get_id());
                     state.worker_by_actor.insert(replacement_id, wid);
+                    state.router.on_worker_key_change(wid, key.as_ref());
                     state.try_route_next_active_job(Some(wid))?;
                     if matches!(state.pool.get(&wid), Some(w) if w.is_available()) {
                         state.router.on_worker_availability_change(wid, true);
@@ -1071,13 +1081,14 @@ where
                         if should_ping_replacement {
                             let _ = worker.send_factory_ping();
                         }
-                        Some((worker.wid, replacement_id))
+                        Some((worker.wid, replacement_id, worker.current_key().cloned()))
                     } else {
                         None
                     };
-                if let Some((wid, replacement_id)) = replacement {
+                if let Some((wid, replacement_id, key)) = replacement {
                     state.worker_by_actor.remove(&who.get_id());
                     state.worker_by_actor.insert(replacement_id, wid);
+                    state.router.on_worker_key_change(wid, key.as_ref());
                     state.try_route_next_active_job(Some(wid))?;
                     if matches!(state.pool.get(&wid), Some(w) if w.is_available()) {
                         state.router.on_worker_availability_change(wid, true);
