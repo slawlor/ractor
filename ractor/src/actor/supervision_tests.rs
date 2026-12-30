@@ -1892,3 +1892,152 @@ async fn test_simple_monitor() {
     m.stop(None);
     mh.await.unwrap();
 }
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn killing_supervisor_terminates_draining_child() {
+    struct Supervisor;
+    #[cfg_attr(feature = "async-trait", crate::async_trait)]
+    impl Actor for Supervisor {
+        type Msg = ();
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    struct BlockingChild {
+        started: Arc<AtomicU8>,
+    }
+    #[cfg_attr(feature = "async-trait", crate::async_trait)]
+    impl Actor for BlockingChild {
+        type Msg = ();
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _: (),
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            self.started.store(1, Ordering::SeqCst);
+            // Block indefinitely until killed
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    let started = Arc::new(AtomicU8::new(0));
+    let (supervisor, supervisor_handle) = Actor::spawn(None, Supervisor, ())
+        .await
+        .expect("Failed to spawn supervisor");
+    let (child, child_handle) = Actor::spawn_linked(
+        None,
+        BlockingChild {
+            started: started.clone(),
+        },
+        (),
+        supervisor.get_cell(),
+    )
+    .await
+    .expect("Failed to spawn child");
+
+    child.cast(()).expect("Failed to send work to child");
+    periodic_check(
+        || started.load(Ordering::SeqCst) == 1,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    // Transition child into Draining while it is blocked processing work.
+    child.drain().expect("Failed to drain child");
+    assert_eq!(child.get_status(), ActorStatus::Draining);
+
+    // Killing the supervisor must kill the draining child rather than orphaning it.
+    supervisor.kill();
+    supervisor_handle.await.unwrap();
+
+    child
+        .wait(Some(Duration::from_secs(1)))
+        .await
+        .expect("Draining child should be killed when supervisor terminates");
+    child_handle.await.unwrap();
+}
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn supervision_link_rejects_self_links_and_cycles() {
+    struct Node;
+    #[cfg_attr(feature = "async-trait", crate::async_trait)]
+    impl Actor for Node {
+        type Msg = ();
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle_supervisor_evt(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _message: SupervisionEvent,
+            _state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    let (a, ha) = Actor::spawn(None, Node, ()).await.unwrap();
+    let (b, hb) = Actor::spawn(None, Node, ()).await.unwrap();
+    let (c, hc) = Actor::spawn(None, Node, ()).await.unwrap();
+
+    // Self-link is rejected.
+    a.link(a.get_cell());
+    assert!(a.try_get_supervisor().is_none());
+
+    // Build A -> B -> C (A supervises B, B supervises C).
+    b.link(a.get_cell());
+    c.link(b.get_cell());
+    assert_eq!(b.try_get_supervisor(), Some(a.get_cell()));
+    assert_eq!(c.try_get_supervisor(), Some(b.get_cell()));
+
+    // Attempting to link A under B (2-cycle) or under C (3-cycle) must be rejected.
+    a.link(b.get_cell());
+    assert!(a.try_get_supervisor().is_none());
+    a.link(c.get_cell());
+    assert!(a.try_get_supervisor().is_none());
+
+    // Stopping children recursively completes without deadlocking.
+    a.stop_children_and_wait(None, Some(Duration::from_secs(1)))
+        .await;
+    a.stop(None);
+    ha.await.unwrap();
+    hb.await.unwrap();
+    hc.await.unwrap();
+}

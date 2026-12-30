@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
 use self::routing::RouteResult;
@@ -21,6 +23,7 @@ use crate::Actor;
 use crate::ActorId;
 use crate::ActorProcessingErr;
 use crate::ActorRef;
+use crate::ActorStatus;
 use crate::Message;
 use crate::SpawnErr;
 use crate::SupervisionEvent;
@@ -225,6 +228,8 @@ where
     drain_state: DrainState,
     dead_mans_switch: Option<DeadMansSwitchConfiguration>,
     dead_mans_check: Option<DeadMansCheck<FactoryMessage<TKey, TMsg>>>,
+    dead_mans_epoch: u64,
+    dead_mans_fired_epoch: Arc<AtomicU64>,
     capacity_controller: Option<Box<dyn WorkerCapacityController>>,
     lifecycle_hooks: Option<Box<dyn FactoryLifecycleHooks<TKey, TMsg>>>,
 }
@@ -275,18 +280,7 @@ where
     TRouter: Router<TKey, TMsg>,
     TQueue: Queue<TKey, TMsg>,
 {
-    /// This method tries to
-    ///
-    /// 1. Cleanup expired jobs at the head of the queue, discarding them
-    /// 2. Route the next non-expired job (if any)
-    ///     - If a worker-hint was provided, and the worker is available, route it there (this is used
-    ///       for when workers have just completed work, and should immediately receive a new job)
-    ///     - If no hint provided, route to the next worker by routing protocol.
-    fn try_route_next_active_job(
-        &mut self,
-        worker_hint: Option<WorkerId>,
-    ) -> Result<(), ActorProcessingErr> {
-        // cleanup expired messages at the head of the queue
+    fn discard_expired_head_jobs(&mut self) {
         while let Some(true) = self.queue.peek().map(|m| m.is_expired()) {
             // remove the job from the queue
             if let Some(mut job) = self.queue.pop_front() {
@@ -299,14 +293,33 @@ where
                 break;
             }
         }
+    }
 
-        // Note: the while loop here is because if we're ratelimiting we might need to keep trying to route to the hinted
+    /// This method tries to
+    ///
+    /// 1. Cleanup expired jobs at the head of the queue, discarding them
+    /// 2. Route the next non-expired job (if any)
+    ///     - If a worker-hint was provided, and the worker is available, route it there (this is used
+    ///       for when workers have just completed work, and should immediately receive a new job)
+    ///     - If no hint provided, route to the next worker by routing protocol.
+    fn try_route_next_active_job(
+        &mut self,
+        worker_hint: Option<WorkerId>,
+    ) -> Result<(), ActorProcessingErr> {
+        // Note: the loop here is because if we're ratelimiting we might need to keep trying to route to the hinted
         // worker (if possible) until there's either no more jobs for the given hint, or we've flushed the queue, or we're
         // no longer ratelimiting
-        while let Some(worker) = self.queue.peek().and_then(|job| {
-            self.router
-                .choose_target_worker(job, self.pool_size, worker_hint, &self.pool)
-        }) {
+        loop {
+            // cleanup expired messages at the head of the queue before peeking/routing
+            self.discard_expired_head_jobs();
+
+            let Some(worker) = self.queue.peek().and_then(|job| {
+                self.router
+                    .choose_target_worker(job, self.pool_size, worker_hint, &self.pool)
+            }) else {
+                break;
+            };
+
             if let Some(job) = self.queue.pop_front() {
                 match self.router.route_message(
                     job,
@@ -369,6 +382,8 @@ where
                         if let Some(handler) = &self.discard_handler {
                             handler.discard(DiscardReason::Loadshed, &mut msg);
                         }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -698,32 +713,35 @@ where
 
     fn reschedule_dead_mans_check(&mut self, myself: &ActorRef<FactoryMessage<TKey, TMsg>>) {
         self.cancel_dead_mans_check();
+        self.dead_mans_epoch = self.dead_mans_epoch.wrapping_add(1);
         if let Some(dmd) = &self.dead_mans_switch {
-            self.dead_mans_check = Some(myself.send_after(dmd.detection_timeout, || {
+            let epoch = self.dead_mans_epoch;
+            let fired_epoch = self.dead_mans_fired_epoch.clone();
+            self.dead_mans_check = Some(myself.send_after(dmd.detection_timeout, move || {
+                fired_epoch.store(epoch, AtomicOrdering::Release);
                 FactoryMessage::IdentifyStuckWorkers
             }));
         }
     }
 
     async fn identify_stuck_workers(&mut self, myself: &ActorRef<FactoryMessage<TKey, TMsg>>) {
+        if self.dead_mans_fired_epoch.load(AtomicOrdering::Acquire) != self.dead_mans_epoch {
+            // Ignore stale check messages that were already queued before a reconfiguration.
+            return;
+        }
         self.cancel_dead_mans_check();
         if let Some(dmd) = &self.dead_mans_switch {
-            let mut dead_workers = vec![];
             for worker in self.pool.values_mut() {
-                if worker.is_stuck(dmd.detection_timeout) && dmd.kill_worker {
+                if worker.actor.get_status() < ActorStatus::Stopping
+                    && worker.is_stuck(dmd.detection_timeout)
+                    && dmd.kill_worker
+                {
                     tracing::warn!(
                         factory = ?myself, "Factory killing stuck worker {}",
                         worker.wid
                     );
                     worker.actor.kill();
-                    if let Some(h) = worker.get_join_handle() {
-                        dead_workers.push(h);
-                    }
                 }
-            }
-
-            for w in dead_workers.into_iter() {
-                let _ = w.await;
             }
 
             self.reschedule_dead_mans_check(myself);
@@ -805,6 +823,9 @@ where
         }
         if let Some(stats) = stats {
             tracing::debug!("Updating factory stats layer: HasValue={}", stats.is_some());
+            for worker in self.pool.values_mut() {
+                worker.stats = stats.clone();
+            }
             self.stats = stats;
         }
         if let Some(worker_count) = worker_count {
@@ -933,11 +954,19 @@ where
         myself.send_after(CALCULATE_FREQUENCY, || FactoryMessage::Calculate);
 
         // startup stuck worker detection
-        let dead_mans_check = dead_mans_switch.as_ref().map(|dmd| {
-            myself.send_after(dmd.detection_timeout, || {
-                FactoryMessage::IdentifyStuckWorkers
-            })
-        });
+        let dead_mans_fired_epoch = Arc::new(AtomicU64::new(0));
+        let (dead_mans_epoch, dead_mans_check) = match dead_mans_switch.as_ref() {
+            Some(dmd) => {
+                let epoch = 1u64;
+                let fired_epoch = dead_mans_fired_epoch.clone();
+                let handle = myself.send_after(dmd.detection_timeout, move || {
+                    fired_epoch.store(epoch, AtomicOrdering::Release);
+                    FactoryMessage::IdentifyStuckWorkers
+                });
+                (epoch, Some(handle))
+            }
+            None => (0, None),
+        };
 
         // initial state
         Ok(FactoryState {
@@ -950,6 +979,8 @@ where
             capacity_controller,
             dead_mans_switch,
             dead_mans_check,
+            dead_mans_epoch,
+            dead_mans_fired_epoch,
             discard_handler,
             discard_settings,
             lifecycle_hooks,

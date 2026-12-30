@@ -284,3 +284,145 @@ async fn test_dynamic_settings() {
     factory.stop(None);
     factory_handle.await.unwrap();
 }
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn update_settings_propagates_stats_to_existing_workers() {
+    struct CountingStats {
+        worker_pongs: Arc<AtomicU8>,
+    }
+
+    impl FactoryStatsLayer for CountingStats {
+        fn worker_ping_received(&self, _factory: &str, _time: Duration) {
+            self.worker_pongs.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let worker_pongs = Arc::new(AtomicU8::new(0));
+    let factory_definition = Factory::<
+        (),
+        (),
+        (),
+        TestWorker,
+        routing::QueuerRouting<(), ()>,
+        queues::DefaultQueue<(), ()>,
+    >::default();
+    let args = FactoryArguments::builder()
+        .num_initial_workers(1)
+        .queue(Default::default())
+        .router(Default::default())
+        .worker_builder(Box::new(TestWorkerBuilder))
+        .build();
+    let (factory, factory_handle) = Actor::spawn(None, factory_definition, args)
+        .await
+        .expect("Failed to spawn factory");
+
+    // Dynamically attach a stats layer after workers are already spawned.
+    factory
+        .cast(FactoryMessage::UpdateSettings(
+            UpdateSettingsRequest::builder()
+                .stats(Some(Arc::new(CountingStats {
+                    worker_pongs: worker_pongs.clone(),
+                })))
+                .build(),
+        ))
+        .expect("Failed to update settings");
+
+    crate::common_test::periodic_check(
+        || worker_pongs.load(Ordering::SeqCst) >= 1,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    factory.stop(None);
+    factory_handle.await.unwrap();
+}
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn oldest_discard_stops_when_custom_queue_returns_none() {
+    #[derive(Default)]
+    struct NonDiscardableQueue {
+        inner: queues::DefaultQueue<(), ()>,
+    }
+
+    impl queues::Queue<(), ()> for NonDiscardableQueue {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn is_empty(&self) -> bool {
+            self.inner.is_empty()
+        }
+        fn pop_front(&mut self) -> Option<Job<(), ()>> {
+            self.inner.pop_front()
+        }
+        fn discard_oldest(&mut self) -> Option<Job<(), ()>> {
+            None
+        }
+        fn peek(&self) -> Option<&Job<(), ()>> {
+            self.inner.peek()
+        }
+        fn push_back(&mut self, job: Job<(), ()>) {
+            self.inner.push_back(job);
+        }
+        fn remove_expired_items(
+            &mut self,
+            discard_handler: &Option<Arc<dyn DiscardHandler<(), ()>>>,
+        ) -> usize {
+            self.inner.remove_expired_items(discard_handler)
+        }
+    }
+
+    let factory_definition = Factory::<
+        (),
+        (),
+        (),
+        TestWorker,
+        routing::QueuerRouting<(), ()>,
+        NonDiscardableQueue,
+    >::default();
+    let args = FactoryArguments::builder()
+        .num_initial_workers(1)
+        .queue(NonDiscardableQueue::default())
+        .router(Default::default())
+        .worker_builder(Box::new(TestWorkerBuilder))
+        .discard_settings(DiscardSettings::Static {
+            limit: 1,
+            mode: DiscardMode::Oldest,
+        })
+        .build();
+    let (factory, factory_handle) = Actor::spawn(None, factory_definition, args)
+        .await
+        .expect("Failed to spawn factory");
+
+    // Enqueue more jobs than `limit` so `maybe_enqueue` invokes `discard_oldest()`.
+    // Previously this spun in an infinite loop when `discard_oldest()` returned `None`.
+    for _ in 0..4 {
+        factory
+            .cast(FactoryMessage::Dispatch(Job {
+                accepted: None,
+                key: (),
+                msg: (),
+                options: JobOptions::default(),
+            }))
+            .expect("Failed to dispatch");
+    }
+
+    let _ = factory
+        .call(
+            FactoryMessage::GetAvailableCapacity,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .expect("Factory should remain responsive")
+        .expect("Capacity call should succeed");
+
+    factory.stop(None);
+    factory_handle.await.unwrap();
+}

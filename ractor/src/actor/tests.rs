@@ -2084,3 +2084,65 @@ async fn can_use_call_in_actor() {
 
     assert!(result == 42);
 }
+
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn concurrent_wait_callers_all_complete_without_missing_stop() {
+    struct TestActor;
+
+    #[cfg_attr(feature = "async-trait", crate::async_trait)]
+    impl Actor for TestActor {
+        type Msg = EmptyMessage;
+        type Arguments = ();
+        type State = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    for _ in 0..20 {
+        let (actor, handle) = Actor::spawn(None, TestActor, ())
+            .await
+            .expect("Failed to spawn actor");
+
+        let mut waiters = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let cell = actor.get_cell();
+            waiters.push(crate::concurrency::spawn(async move {
+                cell.wait(Some(Duration::from_secs(2))).await
+            }));
+        }
+
+        // Create two futures before stopping; only poll them after stopping.
+        let unpolled_a = actor.wait(Some(Duration::from_secs(2)));
+        let unpolled_b = actor.wait(Some(Duration::from_secs(2)));
+
+        actor.stop(None);
+        handle.await.unwrap();
+
+        for waiter in waiters {
+            waiter
+                .await
+                .expect("waiter task should not panic")
+                .expect("concurrent waiter should not time out");
+        }
+        unpolled_a
+            .await
+            .expect("first unpolled waiter should complete");
+        unpolled_b
+            .await
+            .expect("second unpolled waiter should complete");
+        actor
+            .wait(Some(Duration::from_secs(2)))
+            .await
+            .expect("post-stop waiter should complete immediately");
+    }
+}

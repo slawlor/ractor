@@ -589,7 +589,7 @@ where
     heartbeat: WorkerHeartbeat,
 
     /// Statistics for the worker
-    stats: Option<Arc<dyn FactoryStatsLayer>>,
+    pub(crate) stats: Option<Arc<dyn FactoryStatsLayer>>,
 
     /// Current pending jobs dispatched to the worker (for tracking stats)
     curr_jobs: HashMap<TKey, JobOptions>,
@@ -810,6 +810,8 @@ where
                     if let Some(handler) = &self.discard_handler {
                         handler.discard(DiscardReason::Loadshed, &mut discarded);
                     }
+                } else {
+                    break;
                 }
             }
         }

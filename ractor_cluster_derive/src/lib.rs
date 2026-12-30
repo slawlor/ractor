@@ -43,10 +43,11 @@ pub fn ractor_message_derive_macro(input: TokenStream) -> TokenStream {
         Err(err) => return err.to_compile_error().into(),
     };
 
+    let ractor = codegen::resolve_ractor_path();
     let name = &ast.ident;
     let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
     let gen = quote! {
-        impl #impl_generics ractor::Message for #name #ty_generics #where_clause {}
+        impl #impl_generics #ractor::Message for #name #ty_generics #where_clause {}
     };
     gen.into()
 }

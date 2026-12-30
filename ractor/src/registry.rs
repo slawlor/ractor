@@ -131,13 +131,14 @@ where
     }
 }
 
-/// Remove an actor from the registry given it's actor name
-pub(crate) fn unregister<K>(name: K)
+/// Remove an actor from the registry given its actor name, only if the
+/// currently registered entry matches `id`.
+pub(crate) fn unregister_if_matches<K>(name: K, id: crate::ActorId)
 where
     K: AsRef<str>,
 {
     if let Some(reg) = ACTOR_REGISTRY.get() {
-        let _ = reg.remove(name.as_ref());
+        let _ = reg.remove_if(name.as_ref(), |_, cell| cell.get_id() == id);
     }
 }
 

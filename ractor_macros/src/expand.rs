@@ -300,7 +300,14 @@ fn resolve_ractor_path_with<E>(
     match find_crate() {
         Ok(FoundCrate::Itself) => syn::parse_quote!(crate),
         Ok(FoundCrate::Name(name)) => {
-            let crate_ident = syn::Ident::new(&name.replace('-', "_"), Span::call_site());
+            let sanitized = name.replace('-', "_");
+            let crate_ident = match sanitized.as_str() {
+                "crate" | "self" | "super" | "Self" => {
+                    return syn::parse_quote!(::ractor);
+                }
+                _ => syn::parse_str::<syn::Ident>(&sanitized)
+                    .unwrap_or_else(|_| syn::Ident::new_raw(&sanitized, Span::call_site())),
+            };
             syn::parse_quote!(::#crate_ident)
         }
         Err(_) => syn::parse_quote!(::ractor),
@@ -346,6 +353,13 @@ mod resolve_ractor_path_tests {
         let path = resolve_ractor_path_with(None, || Ok::<_, ()>(FoundCrate::Itself));
 
         assert_eq!(path_string(&path), "crate");
+    }
+
+    #[test]
+    fn keyword_crate_alias_uses_raw_identifier() {
+        let path = resolve_ractor_path_with(None, || Ok::<_, ()>(FoundCrate::Name("match".into())));
+
+        assert_eq!(path_string(&path), ":: r#match");
     }
 }
 
@@ -1444,9 +1458,11 @@ fn parse_handler_pattern(
 }
 
 fn validate_unique_patterns(handlers: &[Handler], handler_kind: HandlerKind) -> syn::Result<()> {
-    let mut patterns = HashSet::new();
+    let mut unconditional_patterns = HashSet::new();
+    let mut conditional_patterns = HashSet::new();
     for handler in handlers {
-        if !patterns.insert(&handler.pattern_key) {
+        if handler.cfg_attributes.is_empty() && !unconditional_patterns.insert(&handler.pattern_key)
+        {
             return Err(syn::Error::new(
                 handler.pattern.span(),
                 format!(
@@ -1454,6 +1470,26 @@ fn validate_unique_patterns(handlers: &[Handler], handler_kind: HandlerKind) -> 
                     handler_kind.event_label()
                 ),
             ));
+        }
+    }
+    for handler in handlers {
+        if !handler.cfg_attributes.is_empty() {
+            let cfg_key: Vec<String> = handler
+                .cfg_attributes
+                .iter()
+                .map(|attr| attr.to_token_stream().to_string())
+                .collect();
+            if unconditional_patterns.contains(&handler.pattern_key)
+                || !conditional_patterns.insert((&handler.pattern_key, cfg_key))
+            {
+                return Err(syn::Error::new(
+                    handler.pattern.span(),
+                    format!(
+                        "this {} variant already has a handler",
+                        handler_kind.event_label()
+                    ),
+                ));
+            }
         }
     }
     Ok(())

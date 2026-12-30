@@ -147,6 +147,7 @@ where
     TMsg: Message,
 {
     q: VecDeque<Job<TKey, TMsg>>,
+    ttl_job_count: usize,
 }
 
 impl<TKey, TMsg> Debug for DefaultQueue<TKey, TMsg>
@@ -165,7 +166,10 @@ where
     TMsg: Message,
 {
     fn default() -> Self {
-        Self { q: VecDeque::new() }
+        Self {
+            q: VecDeque::new(),
+            ttl_job_count: 0,
+        }
     }
 }
 
@@ -186,7 +190,11 @@ where
 
     /// Pop the next message from the front of the queue
     fn pop_front(&mut self) -> Option<Job<TKey, TMsg>> {
-        self.q.pop_front()
+        let job = self.q.pop_front()?;
+        if job.options.ttl().is_some() {
+            self.ttl_job_count = self.ttl_job_count.saturating_sub(1);
+        }
+        Some(job)
     }
 
     fn discard_oldest(&mut self) -> Option<Job<TKey, TMsg>> {
@@ -199,6 +207,9 @@ where
 
     /// Push an item to the back of the queue, with the given priority
     fn push_back(&mut self, job: Job<TKey, TMsg>) {
+        if job.options.ttl().is_some() {
+            self.ttl_job_count += 1;
+        }
         self.q.push_back(job)
     }
 
@@ -207,10 +218,17 @@ where
         &mut self,
         discard_handler: &Option<Arc<dyn DiscardHandler<TKey, TMsg>>>,
     ) -> usize {
+        if self.ttl_job_count == 0 {
+            return 0;
+        }
         let before = self.q.len();
+        let ttl_job_count = &mut self.ttl_job_count;
         // scan backlog for expired jobs and pop, discard, and drop them
         self.q.retain_mut(|queued_item| {
             if queued_item.is_expired() {
+                if queued_item.options.ttl().is_some() {
+                    *ttl_job_count = ttl_job_count.saturating_sub(1);
+                }
                 if let Some(handler) = discard_handler {
                     handler.discard(DiscardReason::TtlExpired, queued_item);
                 }
@@ -236,6 +254,7 @@ where
     TPriorityManager: PriorityManager<TKey, TPriority>,
 {
     queues: [VecDeque<Job<TKey, TMsg>>; NUM_PRIORITIES],
+    ttl_job_count: usize,
     priority_manager: TPriorityManager,
     _p: PhantomData<fn() -> TPriority>,
 }
@@ -268,6 +287,7 @@ where
             _p: PhantomData,
             priority_manager,
             queues: [(); NUM_PRIORITIES].map(|_| VecDeque::new()),
+            ttl_job_count: 0,
         }
     }
 }
@@ -294,6 +314,9 @@ where
     fn pop_front(&mut self) -> Option<Job<TKey, TMsg>> {
         for queue in &mut self.queues {
             if let Some(r) = queue.pop_front() {
+                if r.options.ttl().is_some() {
+                    self.ttl_job_count = self.ttl_job_count.saturating_sub(1);
+                }
                 return Some(r);
             }
         }
@@ -303,6 +326,9 @@ where
     fn discard_oldest(&mut self) -> Option<Job<TKey, TMsg>> {
         for queue in self.queues.iter_mut().rev() {
             if let Some(r) = queue.pop_front() {
+                if r.options.ttl().is_some() {
+                    self.ttl_job_count = self.ttl_job_count.saturating_sub(1);
+                }
                 return Some(r);
             }
         }
@@ -321,6 +347,9 @@ where
 
     /// Push an item to the back of the queue
     fn push_back(&mut self, job: Job<TKey, TMsg>) {
+        if job.options.ttl().is_some() {
+            self.ttl_job_count += 1;
+        }
         let priority = self
             .priority_manager
             .get_priority(&job.key)
@@ -334,12 +363,19 @@ where
         &mut self,
         discard_handler: &Option<Arc<dyn DiscardHandler<TKey, TMsg>>>,
     ) -> usize {
+        if self.ttl_job_count == 0 {
+            return 0;
+        }
         let mut num_removed = 0;
+        let ttl_job_count = &mut self.ttl_job_count;
 
         // scan backlog for expired jobs and pop, discard, and drop them
         for queue in &mut self.queues {
             queue.retain_mut(|queued_item| {
                 if queued_item.is_expired() {
+                    if queued_item.options.ttl().is_some() {
+                        *ttl_job_count = ttl_job_count.saturating_sub(1);
+                    }
                     if let Some(handler) = discard_handler {
                         handler.discard(DiscardReason::TtlExpired, queued_item);
                     }

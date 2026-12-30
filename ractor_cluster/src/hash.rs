@@ -8,20 +8,26 @@
 pub(crate) const DIGEST_BYTES: usize = 32;
 pub(crate) type Digest = [u8; DIGEST_BYTES];
 
-/// Compute a challenge digest
+/// Compute a challenge digest without allocating a plaintext copy of the secret.
 pub(crate) fn challenge_digest(secret: &'_ str, challenge: u32) -> Digest {
-    use sha2::Digest;
+    use sha2::Digest as ShaDigest;
 
-    let secret_bytes = secret.as_bytes();
-    let mut data = vec![0u8; secret_bytes.len() + 4];
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(challenge.to_be_bytes());
+    hasher.update(secret.as_bytes());
+    hasher.finalize().into()
+}
 
-    let challenge_bytes = challenge.to_be_bytes();
-    data[0..4].copy_from_slice(&challenge_bytes);
-    data[4..].copy_from_slice(secret_bytes);
-
-    let hash = sha2::Sha256::digest(&data);
-
-    hash.into()
+/// Compare two byte slices in constant time with respect to their contents.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -43,5 +49,15 @@ mod tests {
                 237, 2, 39, 46, 89, 44, 91, 19, 205, 66, 46, 247
             ]
         );
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        use super::constant_time_eq;
+
+        assert!(constant_time_eq(&[], &[]));
+        assert!(constant_time_eq(&[1, 2, 3, 4], &[1, 2, 3, 4]));
+        assert!(!constant_time_eq(&[1, 2, 3, 4], &[1, 2, 3, 5]));
+        assert!(!constant_time_eq(&[1, 2, 3], &[1, 2, 3, 4]));
     }
 }

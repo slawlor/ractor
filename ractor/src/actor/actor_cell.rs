@@ -248,7 +248,7 @@ impl ActorCell {
         #[cfg(feature = "cluster")]
         if let Err(err) = crate::registry::pid_registry::register_pid(cell.get_id(), cell.clone()) {
             if let Some(r_name) = &name {
-                crate::registry::unregister(r_name);
+                crate::registry::unregister_if_matches(r_name, cell.get_id());
             }
             return Err(err.into());
         }
@@ -344,9 +344,12 @@ impl ActorCell {
                 // unregistry from the PID registry
                 crate::registry::pid_registry::unregister_pid(self.get_id());
             }
-            // If it's enrolled in the registry, remove it
-            if let Some(name) = self.get_name() {
-                crate::registry::unregister(name);
+            // Remote actors are never enrolled in the local name registry, so only
+            // local actors may unregister their own entry (and only if the ID matches).
+            if self.get_id().is_local() {
+                if let Some(name) = self.get_name() {
+                    crate::registry::unregister_if_matches(name, self.get_id());
+                }
             }
             // Leave all + stop monitoring pg groups (if any)
             crate::pg::demonitor_all(self.get_id());
@@ -368,7 +371,7 @@ impl ActorCell {
         let mut pending = vec![self.clone()];
         while let Some(actor) = pending.pop() {
             // We don't need to notify of exit if we're already stopping or stopped.
-            if actor.get_status() <= ActorStatus::Upgrading {
+            if actor.get_status() < ActorStatus::Stopping {
                 actor.kill();
             }
 

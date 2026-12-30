@@ -6,15 +6,22 @@
 //! TCP Server to accept incoming sessions
 
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ractor::cast;
 use ractor::Actor;
 use ractor::ActorProcessingErr;
 use ractor::ActorRef;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use super::IncomingEncryptionMode;
 use crate::node::NodeServerMessage;
+
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A Tcp Socket [Listener] responsible for accepting new connections and spawning [super::session::Session]s
 /// which handle the message sending and receiving over the socket.
@@ -48,6 +55,8 @@ impl Listener {
 /// The Node listener's state
 pub(crate) struct ListenerState {
     listener: Option<TcpListener>,
+    handshake_permits: Arc<Semaphore>,
+    handshake_tasks: JoinSet<()>,
 }
 
 #[derive(crate::RactorMessage)]
@@ -101,6 +110,8 @@ impl Actor for Listener {
         // create the initial state
         Ok(Self::State {
             listener: Some(listener),
+            handshake_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES)),
+            handshake_tasks: JoinSet::new(),
         })
     }
 
@@ -109,6 +120,7 @@ impl Actor for Listener {
         _myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        state.handshake_tasks.abort_all();
         // close the listener properly, in case anyone else has handles to the actor stopping
         // total droppage
         drop(state.listener.take());
@@ -121,42 +133,90 @@ impl Actor for Listener {
         _message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        // Reap any completed TLS handshake tasks.
+        while state.handshake_tasks.try_join_next().is_some() {}
+
         if let Some(listener) = &mut state.listener {
             match listener.accept().await {
                 Ok((stream, addr)) => {
-                    stream.set_nodelay(true)?;
-                    let local = stream.local_addr()?;
-
-                    let session = match &self.encryption {
-                        IncomingEncryptionMode::Raw => Some(super::NetworkStream::Raw {
-                            peer_addr: addr,
-                            local_addr: local,
-                            stream,
-                        }),
-                        IncomingEncryptionMode::Tls(acceptor) => {
-                            match acceptor.accept(stream).await {
-                                Ok(enc_stream) => Some(super::NetworkStream::TlsServer {
-                                    peer_addr: addr,
-                                    local_addr: local,
-                                    stream: enc_stream,
-                                }),
-                                Err(some_err) => {
-                                    tracing::warn!("Error establishing secure socket: {some_err}");
-                                    None
-                                }
-                            }
+                    if let Err(err) = stream.set_nodelay(true) {
+                        tracing::warn!("Failed to set TCP_NODELAY for {addr}: {err}");
+                        let _ = myself.cast(ListenerMessage);
+                        return Ok(());
+                    }
+                    let local = match stream.local_addr() {
+                        Ok(local) => local,
+                        Err(err) => {
+                            tracing::warn!("Failed to query local_addr for {addr}: {err}");
+                            let _ = myself.cast(ListenerMessage);
+                            return Ok(());
                         }
                     };
 
-                    if let Some(stream) = session {
-                        let _ = cast!(
-                            self.session_manager,
-                            NodeServerMessage::ConnectionOpened {
-                                stream: Box::new(stream),
-                                is_server: true
+                    match &self.encryption {
+                        IncomingEncryptionMode::Raw => {
+                            let stream = super::NetworkStream::Raw {
+                                peer_addr: addr,
+                                local_addr: local,
+                                stream,
+                            };
+                            let _ = cast!(
+                                self.session_manager,
+                                NodeServerMessage::ConnectionOpened {
+                                    stream: Box::new(stream),
+                                    is_server: true
+                                }
+                            );
+                            tracing::info!("TCP Session opened for {addr}");
+                        }
+                        IncomingEncryptionMode::Tls(acceptor) => {
+                            match state.handshake_permits.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    let acceptor = acceptor.clone();
+                                    let session_manager = self.session_manager.clone();
+                                    state.handshake_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        match tokio::time::timeout(
+                                            TLS_HANDSHAKE_TIMEOUT,
+                                            acceptor.accept(stream),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(enc_stream)) => {
+                                                let stream = super::NetworkStream::TlsServer {
+                                                    peer_addr: addr,
+                                                    local_addr: local,
+                                                    stream: enc_stream,
+                                                };
+                                                let _ = cast!(
+                                                    session_manager,
+                                                    NodeServerMessage::ConnectionOpened {
+                                                        stream: Box::new(stream),
+                                                        is_server: true
+                                                    }
+                                                );
+                                                tracing::info!("TCP Session opened for {addr}");
+                                            }
+                                            Ok(Err(some_err)) => {
+                                                tracing::warn!(
+                                                    "Error establishing secure socket for {addr}: {some_err}"
+                                                );
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "TLS handshake timed out for {addr}"
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "Dropping incoming TLS connection from {addr}: concurrent handshake limit ({MAX_CONCURRENT_TLS_HANDSHAKES}) reached"
+                                    );
+                                }
                             }
-                        );
-                        tracing::info!("TCP Session opened for {addr}");
+                        }
                     }
                 }
                 Err(socket_accept_error) => {

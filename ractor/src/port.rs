@@ -52,6 +52,11 @@ impl<TMsg> RpcReplyPort<TMsg> {
     pub fn is_closed(&self) -> bool {
         self.port.is_closed()
     }
+
+    /// Wait until the port is closed (i.e. the receiver has been dropped or cancelled)
+    pub async fn closed(&mut self) {
+        self.port.closed().await;
+    }
 }
 
 impl<TMsg> From<concurrency::OneshotSender<TMsg>> for RpcReplyPort<TMsg> {

@@ -385,3 +385,56 @@ async fn test_named_fields_port_not_last() {
         panic!("Deserialized message to incorrect type");
     }
 }
+
+#[ractor::concurrency::test]
+async fn cancelled_rpc_closes_serialized_and_deserialized_bridge_ports() {
+    #[derive(RactorClusterMessage, Debug)]
+    enum CancelMessage {
+        #[rpc]
+        Ask(RpcReplyPort<u32>),
+    }
+
+    // 1. Client-side bridge: dropping the typed receiver (even with NO timeout) must
+    // immediately close the serialized binary reply port so RemoteActor can reclaim it.
+    let (typed_tx, typed_rx) = ractor::concurrency::oneshot::<u32>();
+    let SerializedMessage::Call {
+        reply: mut binary_reply,
+        ..
+    } = CancelMessage::Ask(typed_tx.into())
+        .serialize()
+        .expect("serialize should succeed")
+    else {
+        panic!("expected SerializedMessage::Call");
+    };
+    assert!(!binary_reply.is_closed());
+    drop(typed_rx);
+
+    ractor::concurrency::timeout(
+        ractor::concurrency::Duration::from_secs(1),
+        binary_reply.closed(),
+    )
+    .await
+    .expect("serialized reply port should close promptly when caller cancels");
+    assert!(binary_reply.is_closed());
+
+    // 2. Server-side bridge: dropping the binary receiver must immediately close
+    // the deserialized typed reply port.
+    let (bin_tx, bin_rx) = ractor::concurrency::oneshot::<Vec<u8>>();
+    let CancelMessage::Ask(mut typed_reply) = CancelMessage::deserialize(SerializedMessage::Call {
+        variant: "Ask".to_string(),
+        args: vec![],
+        reply: bin_tx.into(),
+        metadata: None,
+    })
+    .expect("deserialize should succeed");
+    assert!(!typed_reply.is_closed());
+    drop(bin_rx);
+
+    ractor::concurrency::timeout(
+        ractor::concurrency::Duration::from_secs(1),
+        typed_reply.closed(),
+    )
+    .await
+    .expect("deserialized reply port should close promptly when session drops receiver");
+    assert!(typed_reply.is_closed());
+}

@@ -990,3 +990,104 @@ async fn derived_actor_ref() {
         panic!("Invalid error type");
     }
 }
+
+#[cfg(feature = "cluster")]
+#[crate::concurrency::test]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    tracing_test::traced_test
+)]
+async fn thread_local_serialized_decode_failures_do_not_terminate_actor() {
+    use crate::message::BoxedDowncastErr;
+    use crate::message::SerializedMessage;
+    use crate::Message;
+
+    enum ClusterLocalMsg {
+        Valid(u32),
+    }
+
+    impl Message for ClusterLocalMsg {
+        fn serializable() -> bool {
+            true
+        }
+
+        fn deserialize(message: SerializedMessage) -> Result<Self, BoxedDowncastErr> {
+            match message {
+                SerializedMessage::Cast { variant, .. } if variant == "valid" => Ok(Self::Valid(1)),
+                SerializedMessage::Cast { variant, .. } if variant == "panic" => {
+                    panic!("simulated decoder panic");
+                }
+                _ => Err(BoxedDowncastErr),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct ClusterLocalActor;
+
+    impl crate::thread_local::ThreadLocalActor for ClusterLocalActor {
+        type Msg = ClusterLocalMsg;
+        type State = Arc<AtomicU8>;
+        type Arguments = Arc<AtomicU8>;
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(args)
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                ClusterLocalMsg::Valid(v) => {
+                    state.fetch_add(v as u8, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let counter = Arc::new(AtomicU8::new(0));
+    let (actor, handle) = crate::spawn_local::<ClusterLocalActor>(counter.clone(), get_spawner())
+        .await
+        .expect("Failed to spawn cluster thread-local actor");
+
+    // Malformed (Err) and panicking serialized payloads must be dropped without killing the actor.
+    actor
+        .send_serialized(SerializedMessage::Cast {
+            variant: "unknown".to_string(),
+            args: vec![],
+            metadata: None,
+        })
+        .expect("send_serialized should enqueue");
+    actor
+        .send_serialized(SerializedMessage::Cast {
+            variant: "panic".to_string(),
+            args: vec![],
+            metadata: None,
+        })
+        .expect("send_serialized should enqueue");
+    actor
+        .send_serialized(SerializedMessage::Cast {
+            variant: "valid".to_string(),
+            args: vec![],
+            metadata: None,
+        })
+        .expect("send_serialized should enqueue");
+
+    periodic_check(
+        || counter.load(Ordering::SeqCst) == 1,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(actor.get_status(), ActorStatus::Running);
+
+    actor.stop(None);
+    handle.await.unwrap();
+}

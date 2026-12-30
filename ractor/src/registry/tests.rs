@@ -424,4 +424,67 @@ mod pid_registry_tests {
         tracing::debug!("{:?}", ev);
         tracing::debug!("{:?}", PidLifecycleEvent::Terminate(test_actor.get_cell()));
     }
+
+    #[crate::concurrency::test]
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        tracing_test::traced_test
+    )]
+    async fn remote_actor_shutdown_does_not_evict_local_named_actor() {
+        struct LocalActor;
+        #[cfg_attr(feature = "async-trait", crate::async_trait)]
+        impl Actor for LocalActor {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _this_actor: crate::ActorRef<Self::Msg>,
+                _: (),
+            ) -> Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        let shared_name = "remote_cannot_evict_local_actor".to_string();
+        let (local, local_handle) = Actor::spawn(Some(shared_name.clone()), LocalActor, ())
+            .await
+            .expect("Failed to start local actor");
+        let (supervisor, supervisor_handle) = Actor::spawn(None, LocalActor, ())
+            .await
+            .expect("Failed to start supervisor");
+
+        let (remote, remote_handle) = crate::ActorRuntime::spawn_linked_remote(
+            Some(shared_name.clone()),
+            RemoteActor,
+            ActorId::Remote {
+                node_id: 99,
+                pid: 42,
+            },
+            (),
+            supervisor.get_cell(),
+        )
+        .await
+        .expect("Failed to spawn remote actor with same name");
+
+        assert_eq!(
+            crate::registry::where_is(&shared_name).map(|c| c.get_id()),
+            Some(local.get_id())
+        );
+
+        // Shutting down the remote actor must not remove the live local actor's name entry.
+        remote.stop(None);
+        remote_handle.await.expect("Remote actor should stop");
+
+        assert_eq!(
+            crate::registry::where_is(&shared_name).map(|c| c.get_id()),
+            Some(local.get_id())
+        );
+
+        supervisor.stop(None);
+        supervisor_handle.await.unwrap();
+        local.stop(None);
+        local_handle.await.unwrap();
+        assert!(crate::registry::where_is(&shared_name).is_none());
+    }
 }

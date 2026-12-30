@@ -9,6 +9,10 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use prost::Message;
@@ -29,6 +33,21 @@ use tokio::net::TcpStream;
 use crate::RactorMessage;
 
 const FRAME_READ_CHUNK_SIZE: usize = 8 * 1024;
+/// Maximum inbound frame size allowed before authentication completes.
+pub(crate) const PRE_AUTH_MAX_INBOUND_FRAME_SIZE: u64 = 64 * 1024;
+const MAX_WRITE_BATCH_MESSAGES: usize = 256;
+const MAX_WRITE_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_RETAINED_WRITE_BUF_CAPACITY: usize = 64 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn network_message_kind(msg: &crate::protocol::NetworkMessage) -> &'static str {
+    match &msg.message {
+        Some(crate::protocol::meta::network_message::Message::Auth(_)) => "Auth",
+        Some(crate::protocol::meta::network_message::Message::Control(_)) => "Control",
+        Some(crate::protocol::meta::network_message::Message::Node(_)) => "Node",
+        None => "Empty",
+    }
+}
 
 /// Helper method to read exactly `len` bytes while growing the payload only as data arrives.
 async fn read_n_bytes(stream: &mut ActorReadHalf, len: usize) -> Result<Vec<u8>, tokio::io::Error> {
@@ -75,6 +94,7 @@ pub(crate) struct Session {
     pub(crate) peer_addr: SocketAddr,
     pub(crate) local_addr: SocketAddr,
     max_inbound_frame_size: u64,
+    authenticated: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -84,6 +104,7 @@ impl Session {
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
         max_inbound_frame_size: u64,
+        authenticated: Arc<AtomicBool>,
         supervisor: ActorCell,
     ) -> Result<ActorRef<SessionMessage>, SpawnErr> {
         match Actor::spawn_linked(
@@ -93,6 +114,7 @@ impl Session {
                 peer_addr,
                 local_addr,
                 max_inbound_frame_size,
+                authenticated,
             },
             stream,
             supervisor,
@@ -175,6 +197,7 @@ impl Actor for Session {
             SessionReader {
                 session: myself.clone(),
                 max_inbound_frame_size: self.max_inbound_frame_size,
+                authenticated: self.authenticated.clone(),
             },
             read,
             myself.get_cell(),
@@ -207,17 +230,19 @@ impl Actor for Session {
         match message {
             Self::Msg::Send(msg) => {
                 tracing::debug!(
-                    "SEND: {} -> {} - '{msg:?}'",
+                    "SEND: {} -> {} - {}",
                     self.local_addr,
-                    self.peer_addr
+                    self.peer_addr,
+                    network_message_kind(&msg),
                 );
                 let _ = state.writer_tx.send(msg);
             }
             Self::Msg::ObjectAvailable(msg) => {
                 tracing::debug!(
-                    "RECEIVE {} <- {} - '{msg:?}'",
+                    "RECEIVE {} <- {} - {}",
                     self.local_addr,
                     self.peer_addr,
+                    network_message_kind(&msg),
                 );
                 let _ = self
                     .handler
@@ -337,24 +362,52 @@ async fn run_write_task(
 
         // Encode the first message
         encode_network_message(&first_msg, &mut buf);
+        let mut batch_count = 1usize;
 
-        // Drain any additional pending messages for batching
-        while let Ok(msg) = rx.try_recv() {
-            encode_network_message(&msg, &mut buf);
+        // Drain additional pending messages up to the batch limits for coalescing
+        while batch_count < MAX_WRITE_BATCH_MESSAGES && buf.len() < MAX_WRITE_BATCH_BYTES {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    encode_network_message(&msg, &mut buf);
+                    batch_count += 1;
+                }
+                Err(_) => break,
+            }
         }
 
-        // Write the entire batch
-        if let Err(write_err) = stream.write_all(&buf).await {
-            tracing::warn!("Error writing to the stream '{write_err}'");
-            session.stop(Some("channel_closed".to_string()));
-            return;
+        // Write the entire batch with a deadline so a wedged peer cannot stall forever
+        match tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(&buf)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(write_err)) => {
+                tracing::warn!("Error writing to the stream '{write_err}'");
+                session.stop(Some("channel_closed".to_string()));
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("Timed out writing to cluster stream");
+                session.stop(Some("write_timeout".to_string()));
+                return;
+            }
         }
 
         // Flush once for the entire batch
-        if let Err(flush_err) = stream.flush().await {
-            tracing::warn!("Error flushing the stream '{flush_err}'");
-            session.stop(Some("channel_closed".to_string()));
-            return;
+        match tokio::time::timeout(WRITE_TIMEOUT, stream.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(flush_err)) => {
+                tracing::warn!("Error flushing the stream '{flush_err}'");
+                session.stop(Some("channel_closed".to_string()));
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("Timed out flushing cluster stream");
+                session.stop(Some("write_timeout".to_string()));
+                return;
+            }
+        }
+
+        // Release excess capacity after large spikes
+        if buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
+            buf = Vec::new();
         }
     }
 
@@ -366,6 +419,7 @@ async fn run_write_task(
 struct SessionReader {
     session: ActorRef<SessionMessage>,
     max_inbound_frame_size: u64,
+    authenticated: Arc<AtomicBool>,
 }
 
 /// The node connection messages
@@ -459,8 +513,14 @@ impl Actor for SessionReader {
     ) -> Result<(), ActorProcessingErr> {
         match message {
             Self::Msg::WaitForObject => {
+                let effective_limit = if self.authenticated.load(Ordering::Acquire) {
+                    self.max_inbound_frame_size
+                } else {
+                    self.max_inbound_frame_size
+                        .min(PRE_AUTH_MAX_INBOUND_FRAME_SIZE)
+                };
                 let read_result = match state.reader.as_mut() {
-                    Some(stream) => read_network_message(stream, self.max_inbound_frame_size).await,
+                    Some(stream) => read_network_message(stream, effective_limit).await,
                     None => {
                         myself.stop(Some("channel_closed".to_string()));
                         return Ok(());
@@ -714,6 +774,7 @@ mod tests {
             SessionReader {
                 session: sink.clone(),
                 max_inbound_frame_size,
+                authenticated: Arc::new(AtomicBool::new(true)),
             },
             reader,
         )
@@ -771,5 +832,37 @@ mod tests {
             offset: 0,
         }));
         assert_reader_stops(reader, 1).await;
+    }
+
+    #[ractor::concurrency::test]
+    async fn unauthenticated_reader_enforces_smaller_pre_auth_frame_limit() {
+        // Advertise a frame larger than PRE_AUTH_MAX_INBOUND_FRAME_SIZE but well below
+        // the post-auth limit (16 MiB). The unauthenticated reader must reject it
+        // immediately without reading the body.
+        let oversized_pre_auth = (PRE_AUTH_MAX_INBOUND_FRAME_SIZE + 1).to_be_bytes();
+        let reader = ActorReadHalf::External(Box::new(Cursor::new(oversized_pre_auth.to_vec())));
+
+        let (sink, sink_handle) = Actor::spawn(None, FrameSink, ())
+            .await
+            .expect("frame sink should start");
+        let (_reader, reader_handle) = Actor::spawn(
+            None,
+            SessionReader {
+                session: sink.clone(),
+                max_inbound_frame_size: crate::node::DEFAULT_MAX_INBOUND_FRAME_SIZE,
+                authenticated: Arc::new(AtomicBool::new(false)),
+            },
+            reader,
+        )
+        .await
+        .expect("session reader should start");
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), reader_handle)
+            .await
+            .expect("oversized pre-auth frame should stop the reader")
+            .expect("session reader task should exit cleanly");
+
+        sink.stop(None);
+        sink_handle.await.expect("frame sink should stop cleanly");
     }
 }
